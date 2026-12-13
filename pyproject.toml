@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pseudoNightVision"
+version = "1.0.0"
+description = "Live low-light video from the MacBook camera using pixel changes - no exposure tricks, no extra hardware"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "numpy>=1.26",
+    "opencv-python>=4.10",
+    "scikit-image>=0.24",
+    "PyWavelets>=1.6",
+]
+
+[project.optional-dependencies]
+macos = [
+    "pyobjc-core>=10.3",
+    "pyobjc-framework-AVFoundation>=10.3",
+    "pyobjc-framework-Quartz>=10.3",
+    "pyobjc-framework-CoreMedia>=10.3",
+]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+pnv = "pnv.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"

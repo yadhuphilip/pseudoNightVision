@@ -1,0 +1,11 @@
+# Pinned for the macOS / Apple Silicon build.
+# Python 3.10 - 3.12 (the AVFoundation bindings have no 3.13 wheels yet).
+numpy>=1.26,<3
+opencv-python>=4.10
+scikit-image>=0.24
+PyWavelets>=1.6
+pyobjc-core>=10.3
+pyobjc-framework-AVFoundation>=10.3
+pyobjc-framework-Quartz>=10.3
+pyobjc-framework-CoreMedia>=10.3
+pytest>=8.0

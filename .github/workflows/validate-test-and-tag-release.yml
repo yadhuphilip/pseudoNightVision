@@ -1,0 +1,227 @@
+name: Validate, Test, and Tag Release
+
+on:
+  push:
+    branches: [main]
+
+# One release at a time so two merges cannot race the same version.
+concurrency:
+  group: validate-release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # >>> VALIDATE_START — replace this block with the project's language steps.
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y libgl1 libglib2.0-0
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e . pytest
+
+      - name: Compile / static check
+        run: python -m compileall -q src
+
+      - name: Run unit tests
+        run: python -m pytest -q
+      # >>> VALIDATE_END
+
+  notes:
+    name: Generate release notes
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.notes.outputs.version }}
+      bump: ${{ steps.notes.outputs.bump }}
+      notes: ${{ steps.notes.outputs.notes }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # need all history and tags
+
+      - name: Build release notes
+        id: notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          skip() {
+            echo "$1"
+            {
+              echo "version="
+              echo "bump="
+              echo "notes="
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          # Safe rerun: never bump a commit that already has a semver tag.
+          existing="$(git tag --points-at "$GITHUB_SHA" --list 'v*' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)"
+          if [ -n "$existing" ]; then
+            skip "Commit already tagged ${existing}; skipping release."
+          fi
+
+          # Prefer the merged PR title; fall back to the commit subject.
+          # If the API call fails, discard any output so error JSON is never
+          # mistaken for a title.
+          if ! pr_title="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
+            --jq '.[0].title // empty' 2>/dev/null)"; then
+            pr_title=""
+          fi
+          if [ -n "$pr_title" ]; then
+            title="$pr_title"
+            source="Merged PR"
+            echo "Merged PR title: $title"
+          else
+            title="$(git log -1 --pretty=%s)"
+            source="Commit"
+            echo "No merged PR found; using commit subject: $title"
+          fi
+
+          if printf '%s\n' "$title" | grep -Eiqw 'major'; then
+            bump=major
+          elif printf '%s\n' "$title" | grep -Eiqw 'minor'; then
+            bump=minor
+          elif printf '%s\n' "$title" | grep -Eiqw 'patch'; then
+            bump=patch
+          else
+            skip "No major/minor/patch keyword; skipping release."
+          fi
+
+          latest="$(git tag --list 'v*' --sort=-v:refname \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)"
+          if [ -z "$latest" ]; then
+            skip "No semver tag yet; create the baseline v1.0.0 tag first."
+          fi
+
+          base="${latest#v}"
+          IFS=. read -r major minor patch <<< "$base"
+          case "$bump" in
+            major) major=$((major + 1)); minor=0; patch=0 ;;
+            minor) minor=$((minor + 1)); patch=0 ;;
+            patch) patch=$((patch + 1)) ;;
+          esac
+          version="v${major}.${minor}.${patch}"
+          echo "Latest tag: $latest"
+          echo "Next version: $version"
+
+          tmpdir="$(mktemp -d)"
+          : > "$tmpdir/breaking"
+          : > "$tmpdir/features"
+          : > "$tmpdir/fixes"
+          : > "$tmpdir/docs"
+          : > "$tmpdir/maintenance"
+          : > "$tmpdir/other"
+
+          commits="$(git log --no-merges --pretty=format:'%h%x09%s' "${latest}..${GITHUB_SHA}")"
+          while IFS=$'\t' read -r sha subject; do
+            [ -n "$sha" ] || continue
+            lower="$(printf '%s' "$subject" | tr '[:upper:]' '[:lower:]')"
+            case "$lower" in
+              *'!:'*|*'breaking change'*) target=breaking ;;
+              'feat:'*|'feat('*) target=features ;;
+              'fix:'*|'fix('*) target=fixes ;;
+              'docs:'*|'docs('*) target=docs ;;
+              'chore:'*|'chore('*|'ci:'*|'test:'*|'test('*|'refactor:'*|'refactor('*|'perf:'*|'perf('*|'build:'*|'build('*|'style:'*|'style('*|'revert:'*|'revert('*) target=maintenance ;;
+              *) target=other ;;
+            esac
+            printf -- '- %s (`%s`)\n' "$subject" "$sha" >> "$tmpdir/$target"
+          done <<< "$commits"
+
+          notes_file="$tmpdir/release-notes.md"
+          {
+            echo "Release ${version} (${bump})"
+            echo
+            echo "${source}: ${title}"
+            echo
+            if [ -z "$commits" ]; then
+              echo "_No commits found since ${latest}._"
+            else
+              for pair in "breaking:Breaking changes" \
+                          "features:Features" \
+                          "fixes:Fixes" \
+                          "docs:Documentation" \
+                          "maintenance:Maintenance" \
+                          "other:Other"; do
+                key="${pair%%:*}"
+                label="${pair#*:}"
+                if [ -s "$tmpdir/$key" ]; then
+                  echo "### $label"
+                  cat "$tmpdir/$key"
+                  echo
+                fi
+              done
+            fi
+          } > "$notes_file"
+
+          cat "$notes_file"
+          {
+            echo "## Release notes preview"
+            echo
+            cat "$notes_file"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          {
+            echo "version=$version"
+            echo "bump=$bump"
+            echo "notes<<RELEASE_NOTES_EOF_7f3a"
+            cat "$notes_file"
+            echo "RELEASE_NOTES_EOF_7f3a"
+          } >> "$GITHUB_OUTPUT"
+
+  tag:
+    name: Create annotated tag
+    needs: notes
+    if: needs.notes.outputs.version != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # need tags to check for an existing one
+
+      - name: Create and push tag
+        env:
+          VERSION: ${{ needs.notes.outputs.version }}
+          NOTES: ${{ needs.notes.outputs.notes }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
+            echo "Tag ${VERSION} already exists; nothing to push."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          printf '%s\n' "$NOTES" > release-notes.md
+          git tag -a "$VERSION" --cleanup=verbatim -F release-notes.md "$GITHUB_SHA"
+          git push origin "$VERSION"
